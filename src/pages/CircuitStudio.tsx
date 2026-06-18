@@ -287,6 +287,7 @@ export const CircuitStudio: React.FC = () => {
           <div style={{ width: 300, flexShrink: 0, overflow: 'hidden' }}>
             <AIAssistant
               diagram={diagram}
+              simulationResult={simulationResult}
               analysisResult={analysisResult}
               onApplyActions={applyAIActions}
               onRunAnalysis={runAnalysis}

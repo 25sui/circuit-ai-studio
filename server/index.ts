@@ -661,7 +661,7 @@ const AI_MODEL = process.env.AI_MODEL || 'deepseek-chat';
 /**
  * 构建 AI 系统提示词（含当前电路上下文）
  */
-function buildSystemPrompt(circuitJson: string | undefined): string {
+function buildSystemPrompt(circuitJson: string | undefined, simulationJson?: string): string {
   let circuitSummary = "当前画布为空。";
   if (circuitJson) {
     try {
@@ -684,10 +684,32 @@ function buildSystemPrompt(circuitJson: string | undefined): string {
     } catch { /* ignore parse error */ }
   }
 
+  // 添加仿真结果（如有）
+  let simSummary = '';
+  if (simulationJson) {
+    try {
+      const sim = JSON.parse(simulationJson);
+      if (sim && sim.success && sim.nodes && sim.nodes.length > 0) {
+        simSummary = '\n## 仿真结果\n';
+        simSummary += `总功耗: ${sim.totalPower || 0}W\n`;
+        simSummary += '节点电压:\n';
+        sim.nodes.slice(0, 10).forEach((n: any) => {
+          simSummary += `  - ${n.id}: ${n.voltage.toFixed(3)}V\n`;
+        });
+        simSummary += '支路电流/功率:\n';
+        sim.branches.slice(0, 10).forEach((b: any) => {
+          const iMA = (b.current * 1000).toFixed(3);
+          simSummary += `  - ${b.id}: ${iMA}mA, ${b.power.toFixed(4)}W\n`;
+        });
+      }
+    } catch { /* ignore */ }
+  }
+
   return `你是一个专业的电路设计 AI 助手，精通模拟电路、数字电路和电子元器件。
 
 ## 当前画布状态
 ${circuitSummary}
+${simSummary}
 
 ## 你的任务
 根据用户的自然语言描述，设计或修改电路，并以 JSON 格式返回操作指令。
@@ -764,6 +786,7 @@ ${circuitSummary}
 6. 如果用户要求"在现有电路上添加"，使用已有的元件 ref 进行连线
 7. **分析电路时，严格基于上面"当前画布状态"中提供的数据，不要凭空假设缺少连线或元件**
 8. 如果连线列表已经显示了完整的回路，说明电路已连接完毕，不要重复建议添加连线
+9. **如果提供了仿真结果，必须基于仿真数据（电压、电流、功率）进行深入分析**：说明电路功能类型、各节点电压含义、各支路电流是否正常、功率是否合理、是否有异常（如电流过大、短路等），并给出优化建议
 
 ## 返回格式
 将 JSON 包裹在代码块中，例如：
@@ -783,7 +806,7 @@ ${circuitSummary}
  * AI 电路对话接口 — 调用真实 AI API
  */
 app.post("/api/ai/chat", async (req, res) => {
-  const { message, circuitJson } = req.body;
+  const { message, circuitJson, simulationJson } = req.body;
 
   if (!message) {
     return res.status(400).json({ error: "消息不能为空" });
@@ -802,7 +825,7 @@ app.post("/api/ai/chat", async (req, res) => {
   }
 
   try {
-    const systemPrompt = buildSystemPrompt(circuitJson);
+    const systemPrompt = buildSystemPrompt(circuitJson, simulationJson);
 
     console.log(`[AI Circuit] 调用 ${AI_MODEL}...`);
     const aiResponse = await fetch(`${AI_API_BASE_URL}/chat/completions`, {

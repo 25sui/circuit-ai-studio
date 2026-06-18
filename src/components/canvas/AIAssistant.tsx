@@ -1,8 +1,8 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { Button, Input, Alert } from 'tdesign-react';
 import { SendIcon, ClearIcon, AddIcon } from 'tdesign-icons-react';
-import { analyzeCircuit } from '../../circuit/simulator';
-import type { CircuitDiagram } from '../../types';
+import { analyzeCircuit, generateSimulationAnalysis } from '../../circuit/simulator';
+import type { CircuitDiagram, SimulationResult } from '../../types';
 
 interface CircuitAction {
   type: 'add_component' | 'add_wire' | 'clear_all' | 'analyze';
@@ -30,6 +30,7 @@ interface AIMessage {
 
 interface AIAssistantProps {
   diagram: CircuitDiagram;
+  simulationResult: SimulationResult | null;
   analysisResult: {
     errors?: Array<{ componentId?: string; message: string }>;
     summary?: string;
@@ -51,6 +52,7 @@ const QUICK_PROMPTS = [
 
 export const AIAssistant: React.FC<AIAssistantProps> = ({
   diagram,
+  simulationResult,
   analysisResult,
   onApplyActions,
   onRunAnalysis,
@@ -64,6 +66,9 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
 
   // 实时分析数据 —— 随 diagram 变化自动更新，无需手动触发
   const liveAnalysis = useMemo(() => analyzeCircuit(diagram), [diagram]);
+
+  // 深度仿真分析 —— 随仿真结果变化自动更新
+  const simAnalysis = useMemo(() => generateSimulationAnalysis(diagram, simulationResult), [diagram, simulationResult]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -139,8 +144,53 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
     setInputValue('');
     setIsLoading(true);
 
-    // 分析查询：直接使用本地实时分析，确保与电路完全同步
+    // 分析查询：基于仿真结果进行深度分析（如有），否则使用基础拓扑分析
     if (isAnalysisQuery) {
+      // 优先使用仿真结果进行深度分析
+      if (simulationResult && simulationResult.success) {
+        const deepAnalysis = generateSimulationAnalysis(diagram, simulationResult);
+        if (deepAnalysis) {
+          const lines: string[] = [];
+          lines.push('');
+          lines.push(`## 🔬 深度仿真分析报告`);
+          lines.push('');
+          lines.push(`**电路类型:** ${deepAnalysis.functionType}`);
+          lines.push('');
+          lines.push(`**节点电压分析:**`);
+          deepAnalysis.nodeAnalysis.forEach(n => lines.push(`  • ${n}`));
+          lines.push('');
+          lines.push(`**支路分析:**`);
+          deepAnalysis.branchAnalysis.forEach(b => lines.push(`  • ${b}`));
+          lines.push('');
+          lines.push(`**功率:** ${deepAnalysis.powerBudget}`);
+          
+          if (deepAnalysis.issues.length > 0) {
+            lines.push('');
+            lines.push('**⚠️ 发现的问题:**');
+            deepAnalysis.issues.forEach(i => lines.push(`  ❌ ${i}`));
+          }
+          
+          if (deepAnalysis.recommendations.length > 0) {
+            lines.push('');
+            lines.push('**💡 建议:**');
+            deepAnalysis.recommendations.forEach(r => lines.push(`  ✅ ${r}`));
+          }
+
+          const analysisContent = lines.join('\n');
+          const assistantMessage: AIMessage = {
+            id: (Date.now() + 1).toString(),
+            role: 'assistant',
+            content: `基于仿真结果的深度电路分析：\n${analysisContent}`,
+            timestamp: Date.now(),
+          };
+          setMessages(prev => [...prev, assistantMessage]);
+          onRunAnalysis();
+          setIsLoading(false);
+          return;
+        }
+      }
+
+      // 无仿真数据时回退到基础拓扑分析
       const localAnalysis = analyzeCircuit(diagram);
       const statusLines = [
         `当前电路包含 ${localAnalysis.componentCount} 个元件，${localAnalysis.wireCount} 条导线。`,
@@ -162,6 +212,10 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
         });
       }
 
+      if (simulationResult && simulationResult.success) {
+        statusLines.push('', '💡 提示：点击"运行仿真"后再次分析，可获取电压/电流/功率等详细数据');
+      }
+
       const analysisContent = statusLines.join('\n');
       const assistantMessage: AIMessage = {
         id: (Date.now() + 1).toString(),
@@ -176,13 +230,14 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
     }
 
     try {
-      // 调用后端 AI API（非分析类查询）
+      // 调用后端 AI API（非分析类查询，包括电路生成等）
       const response = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: currentInput,
           circuitJson: JSON.stringify(diagram),
+          simulationJson: simulationResult ? JSON.stringify(simulationResult) : undefined,
         }),
       });
 
@@ -358,8 +413,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
           </div>
         ))}
 
-        {/* 分析结果 */}
-        {/* 实时分析报告 —— 随画布变化自动更新 */}
+        {/* 实时分析报告 —— 随画布和仿真结果变化自动更新 */}
         <div style={{
           background: '#fff',
           borderRadius: 12,
@@ -368,23 +422,54 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
           boxShadow: '0 2px 8px rgba(0,0,0,0.06)',
           border: '1px solid #e8e8e8',
         }}>
-          <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8, color: '#333' }}>
-            📊 实时电路分析：
-          </div>
-          <div style={{ fontSize: 12, color: '#666', lineHeight: 1.6 }}>
-            <div>📋 统计：{liveAnalysis.componentCount} 个元件，{liveAnalysis.wireCount} 条导线</div>
-            <div style={{ marginTop: 4 }}>
-              {liveAnalysis.hasGround ? '✅' : '❌'} 接地节点：{liveAnalysis.hasGround ? '已设置' : '未设置'}
-            </div>
-            <div>
-              {liveAnalysis.hasSource ? '✅' : '❌'} 激励源：{liveAnalysis.hasSource ? '已设置' : '未设置'}
-            </div>
-            {liveAnalysis.errors.length > 0 && (
-              <div style={{ marginTop: 8, color: '#dc2626' }}>
-                ⚠️ 发现 {liveAnalysis.errors.length} 个问题
+          {simAnalysis ? (
+            <>
+              <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8, color: '#7c3aed' }}>
+                📊 仿真深度分析：
               </div>
-            )}
-          </div>
+              <div style={{ fontSize: 12, color: '#666', lineHeight: 1.6 }}>
+                <div style={{ fontWeight: 500, color: '#333', marginBottom: 4 }}>{simAnalysis.functionType}</div>
+                <div style={{ color: '#888', fontSize: 11, marginBottom: 8 }}>{simAnalysis.summary}</div>
+                {simAnalysis.nodeAnalysis.slice(0, 4).map((n, i) => (
+                  <div key={i}>🔹 {n}</div>
+                ))}
+                {simAnalysis.branchAnalysis.slice(0, 3).map((b, i) => (
+                  <div key={i}>⚡ {b}</div>
+                ))}
+                <div style={{ marginTop: 4, fontWeight: 500 }}>🔋 {simAnalysis.powerBudget}</div>
+                {simAnalysis.issues.length > 0 && (
+                  <div style={{ marginTop: 8, color: '#dc2626', fontWeight: 500 }}>
+                    ⚠️ {simAnalysis.issues.length} 个问题需关注
+                  </div>
+                )}
+                {simAnalysis.recommendations.length > 0 && (
+                  <div style={{ marginTop: 4, color: '#16a34a', fontWeight: 500 }}>
+                    💡 {simAnalysis.recommendations.length} 条优化建议
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8, color: '#333' }}>
+                📊 实时电路分析：
+              </div>
+              <div style={{ fontSize: 12, color: '#666', lineHeight: 1.6 }}>
+                <div>📋 统计：{liveAnalysis.componentCount} 个元件，{liveAnalysis.wireCount} 条导线</div>
+                <div style={{ marginTop: 4 }}>
+                  {liveAnalysis.hasGround ? '✅' : '❌'} 接地节点：{liveAnalysis.hasGround ? '已设置' : '未设置'}
+                </div>
+                <div>
+                  {liveAnalysis.hasSource ? '✅' : '❌'} 激励源：{liveAnalysis.hasSource ? '已设置' : '未设置'}
+                </div>
+                {liveAnalysis.errors.length > 0 && (
+                  <div style={{ marginTop: 8, color: '#dc2626' }}>
+                    ⚠️ 发现 {liveAnalysis.errors.length} 个问题
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         <div ref={messagesEndRef} />
