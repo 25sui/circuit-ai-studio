@@ -670,9 +670,16 @@ function buildSystemPrompt(circuitJson: string | undefined): string {
       const wires = circuit.wires || [];
       if (comps.length > 0) {
         circuitSummary = `当前电路包含 ${comps.length} 个元件、${wires.length} 条导线：\n`;
+        circuitSummary += '【元件列表】\n';
         circuitSummary += comps.map((c: any) =>
-          `  - ${c.label || '未命名'} (ref=${c.ref || '?'}): 类型=${c.type}，位置=(${c.x},${c.y})，属性=${JSON.stringify(c.properties || {})}`
+          `  - ${c.label || '未命名'} (ref=${c.ref || '?'}, id=${c.id}): 类型=${c.type}，位置=(${c.x},${c.y})，属性=${JSON.stringify(c.properties || {})}`
         ).join('\n');
+        if (wires.length > 0) {
+          circuitSummary += '\n【连线列表】\n';
+          circuitSummary += wires.map((w: any) =>
+            `  - 连接: ${w.sourceComponentId}(${w.sourcePortId}) → ${w.targetComponentId}(${w.targetPortId})`
+          ).join('\n');
+        }
       }
     } catch { /* ignore parse error */ }
   }
@@ -755,6 +762,8 @@ ${circuitSummary}
 4. LED 必须串联限流电阻（220Ω-1kΩ）
 5. 运放需要正负电源供电
 6. 如果用户要求"在现有电路上添加"，使用已有的元件 ref 进行连线
+7. **分析电路时，严格基于上面"当前画布状态"中提供的数据，不要凭空假设缺少连线或元件**
+8. 如果连线列表已经显示了完整的回路，说明电路已连接完毕，不要重复建议添加连线
 
 ## 返回格式
 将 JSON 包裹在代码块中，例如：

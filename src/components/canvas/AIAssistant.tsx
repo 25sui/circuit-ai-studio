@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { Button, Input, Alert } from 'tdesign-react';
 import { SendIcon, ClearIcon, AddIcon } from 'tdesign-icons-react';
 import { analyzeCircuit } from '../../circuit/simulator';
+import type { CircuitDiagram } from '../../types';
 
 interface CircuitAction {
   type: 'add_component' | 'add_wire' | 'clear_all' | 'analyze';
@@ -28,10 +29,7 @@ interface AIMessage {
 }
 
 interface AIAssistantProps {
-  diagram: {
-    components: Array<{ id: string; label: string; type: string; ports: Array<{ connected: boolean }> }>;
-    wires: Array<{ id: string }>;
-  };
+  diagram: CircuitDiagram;
   analysisResult: {
     errors?: Array<{ componentId?: string; message: string }>;
     summary?: string;
@@ -128,6 +126,9 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
 
     const currentInput = inputValue; // 保存输入值，供后续使用
 
+    // 如果是分析类查询，优先使用本地实时分析结果，不依赖可能过时的AI历史上下文
+    const isAnalysisQuery = currentInput.includes('分析') || currentInput.includes('analysis') || currentInput.includes('评价');
+
     const userMessage: AIMessage = {
       id: Date.now().toString(),
       role: 'user',
@@ -138,8 +139,44 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
     setInputValue('');
     setIsLoading(true);
 
+    // 分析查询：直接使用本地实时分析，确保与电路完全同步
+    if (isAnalysisQuery) {
+      const localAnalysis = analyzeCircuit(diagram);
+      const statusLines = [
+        `当前电路包含 ${localAnalysis.componentCount} 个元件，${localAnalysis.wireCount} 条导线。`,
+        localAnalysis.hasGround ? '✅ 已正确接地' : '❌ 缺少接地节点',
+        localAnalysis.hasSource ? '✅ 已设置激励源' : '❌ 缺少激励源（电压源/电流源）',
+      ];
+
+      if (localAnalysis.errors.length > 0) {
+        statusLines.push('', '发现的问题：');
+        localAnalysis.errors.forEach(e => {
+          statusLines.push(`${e.severity === 'error' ? '❌' : '⚠️'} ${e.message}`);
+        });
+      }
+
+      if (localAnalysis.suggestions.length > 0) {
+        statusLines.push('', '优化建议：');
+        localAnalysis.suggestions.forEach(s => {
+          statusLines.push(`💡 ${s}`);
+        });
+      }
+
+      const analysisContent = statusLines.join('\n');
+      const assistantMessage: AIMessage = {
+        id: (Date.now() + 1).toString(),
+        role: 'assistant',
+        content: `基于当前电路的实时分析结果：\n\n${analysisContent}`,
+        timestamp: Date.now(),
+      };
+      setMessages(prev => [...prev, assistantMessage]);
+      onRunAnalysis(); // 同时更新外部的 analysisResult
+      setIsLoading(false);
+      return;
+    }
+
     try {
-      // 调用后端 AI API
+      // 调用后端 AI API（非分析类查询）
       const response = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
