@@ -126,10 +126,12 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
   const handleSend = async () => {
     if (!inputValue.trim() || isLoading) return;
 
+    const currentInput = inputValue; // 保存输入值，供后续使用
+
     const userMessage: AIMessage = {
       id: Date.now().toString(),
       role: 'user',
-      content: inputValue,
+      content: currentInput,
       timestamp: Date.now(),
     };
     setMessages(prev => [...prev, userMessage]);
@@ -137,12 +139,12 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
     setIsLoading(true);
 
     try {
-      // 调用后端 API
+      // 调用后端 AI API
       const response = await fetch('http://localhost:3000/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: inputValue,
+          message: currentInput,
           circuitJson: JSON.stringify(diagram),
         }),
       });
@@ -152,12 +154,21 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
 
       if (response.ok) {
         const data = await response.json();
-        assistantContent = data.reply || '收到你的消息，让我为你生成电路。';
-        actions = parseCircuitActions(inputValue);
+        assistantContent = data.reply || '收到你的电路需求，正在为你生成...';
+        // 优先使用后端 AI 返回的 actions
+        if (data.actions && Array.isArray(data.actions) && data.actions.length > 0) {
+          actions = data.actions;
+          console.log('[AI] 使用 AI 生成的 actions:', actions.length, '个');
+        } else {
+          // AI 没有返回 actions，fallback 到本地关键词匹配
+          actions = parseCircuitActions(currentInput);
+          console.log('[AI] AI 未返回 actions，使用本地匹配');
+        }
       } else {
-        // 后端不可用，使用本地解析
-        assistantContent = '（本地模式）正在为你生成电路...';
-        actions = parseCircuitActions(inputValue);
+        // 后端返回错误（如未配置 API Key），使用本地 fallback
+        const data = await response.json().catch(() => ({}));
+        assistantContent = data.reply || '（本地模式）正在为你生成电路...';
+        actions = parseCircuitActions(currentInput);
       }
 
       const assistantMessage: AIMessage = {
@@ -170,15 +181,16 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
       setMessages(prev => [...prev, assistantMessage]);
 
       // 如果是分析请求，自动运行分析
-      if (inputValue.includes('分析') || inputValue.includes('分析')) {
+      if (currentInput.includes('分析')) {
         onRunAnalysis();
       }
     } catch (error) {
+      // 网络错误，使用本地模式
       const errorMessage: AIMessage = {
         id: (Date.now() + 1).toString(),
         role: 'assistant',
-        content: '（本地模式）正在为你生成电路...',
-        actions: parseCircuitActions(inputValue),
+        content: '（网络错误，启用本地模式）正在为你生成电路...',
+        actions: parseCircuitActions(currentInput),
         timestamp: Date.now(),
       };
       setMessages(prev => [...prev, errorMessage]);

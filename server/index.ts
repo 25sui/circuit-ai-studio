@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import { query, unstable_v2_createSession, unstable_v2_authenticate, PermissionResult, CanUseTool } from "@tencent-ai/agent-sdk";
 import { v4 as uuidv4 } from "uuid";
@@ -650,14 +651,119 @@ app.post("/api/chat", async (req, res) => {
   }
 });
 
+// AI API 配置
+const AI_API_KEY = process.env.AI_API_KEY || '';
+const AI_API_BASE_URL = process.env.AI_API_BASE_URL || 'https://api.deepseek.com/v1';
+const AI_MODEL = process.env.AI_MODEL || 'deepseek-chat';
+
 // ============= AI 电路辅助 API =============
 
 /**
- * AI 电路对话接口
- * 接受用户的自然语言描述，由前端本地解析生成电路
+ * 构建 AI 系统提示词（含当前电路上下文）
+ */
+function buildSystemPrompt(circuitJson: string | undefined): string {
+  let circuitSummary = "当前画布为空。";
+  if (circuitJson) {
+    try {
+      const circuit = JSON.parse(circuitJson);
+      const comps = circuit.components || [];
+      const wires = circuit.wires || [];
+      if (comps.length > 0) {
+        circuitSummary = `当前电路包含 ${comps.length} 个元件、${wires.length} 条导线：\n`;
+        circuitSummary += comps.map((c: any) =>
+          `  - ${c.label || '未命名'} (ref=${c.ref || '?'}): 类型=${c.type}，位置=(${c.x},${c.y})，属性=${JSON.stringify(c.properties || {})}`
+        ).join('\n');
+      }
+    } catch { /* ignore parse error */ }
+  }
+
+  return `你是一个专业的电路设计 AI 助手，精通模拟电路、数字电路和电子元器件。
+
+## 当前画布状态
+${circuitSummary}
+
+## 你的任务
+根据用户的自然语言描述，设计或修改电路，并以 JSON 格式返回操作指令。
+
+## 操作指令格式
+你必须返回一个 JSON 对象，包含以下字段：
+- reply: 你的文字回复（中文，专业友好，简要说明你做了什么）
+- actions: 操作指令数组，每个指令包含 type、label、payload
+
+## 可用的操作类型
+
+### 1. add_component — 添加元件
+{
+  "type": "add_component",
+  "label": "添加5V电压源V1",
+  "payload": {
+    "ref": "V1",
+    "componentType": "voltage_source",
+    "x": 100, "y": 150,
+    "properties": { "voltage": 5 }
+  }
+}
+
+### 2. add_wire — 添加连线
+{
+  "type": "add_wire",
+  "label": "连接V1正极到R1左端",
+  "payload": {
+    "fromRef": "V1", "fromPort": "positive",
+    "toRef": "R1", "toPort": "left"
+  }
+}
+
+### 3. clear_all — 清空画布
+{ "type": "clear_all", "label": "清空画布", "payload": {} }
+
+## 元件类型及端口
+- voltage_source: 端口=["positive","negative"], 属性={voltage: 数字(V)}
+- current_source: 端口=["positive","negative"], 属性={current: 数字(A)}
+- resistor: 端口=["left","right"], 属性={resistance: 数字(Ω)}
+- capacitor: 端口=["top","bottom"], 属性={capacitance: 数字(F)}
+- inductor: 端口=["left","right"], 属性={inductance: 数字(H)}
+- diode: 端口=["anode","cathode"]
+- led: 端口=["positive","negative"]
+- ground: 端口=["top"]
+- opamp: 端口=["non_inverting","inverting","output","v_plus","v_minus"]
+- npn_transistor: 端口=["collector","base","emitter"]
+- pnp_transistor: 端口=["collector","base","emitter"]
+
+## 元件布局指导
+- 电压源/电流源放左侧 (x≈100-150)
+- 电阻/电容/电感在中间 (x≈200-400)
+- 地线放底部 (y≈250-300)
+- 垂直间距 80-100px
+- 连线路径：从左到右，从正到负
+
+## 重要规则
+1. 每个电路必须有地线 (ground) 和激励源
+2. 所有电压/电流回路必须闭合
+3. 每个 add_wire 的 ref 必须对应已添加的元件 ref
+4. LED 必须串联限流电阻（220Ω-1kΩ）
+5. 运放需要正负电源供电
+6. 如果用户要求"在现有电路上添加"，使用已有的元件 ref 进行连线
+
+## 返回格式
+将 JSON 包裹在代码块中，例如：
+\`\`\`json
+{
+  "reply": "我已经为你设计了一个分压器电路...",
+  "actions": [
+    { "type": "add_component", "label": "添加5V电压源V1", "payload": { "ref": "V1", "componentType": "voltage_source", "x": 100, "y": 160, "properties": { "voltage": 5 } } },
+    ...
+  ]
+}
+\`\`\`
+`;
+}
+
+/**
+ * AI 电路对话接口 — 调用真实 AI API
  */
 app.post("/api/ai/chat", async (req, res) => {
-  const { message } = req.body;
+  const { message, circuitJson } = req.body;
 
   if (!message) {
     return res.status(400).json({ error: "消息不能为空" });
@@ -665,10 +771,83 @@ app.post("/api/ai/chat", async (req, res) => {
 
   console.log(`[AI Circuit] 收到请求: ${message.slice(0, 80)}`);
 
-  // 返回简单 JSON 响应，前端负责本地解析和电路生成
-  res.json({
-    reply: `收到你的电路需求："${message}"。正在为你解析并生成电路...`,
-  });
+  // 未配置 API Key → 通知前端用本地 fallback
+  if (!AI_API_KEY || AI_API_KEY === 'sk-placeholder-fill-your-key') {
+    console.log('[AI Circuit] API Key 未配置，返回本地模式标识');
+    return res.status(503).json({
+      error: 'no_api_key',
+      reply: 'AI_API_KEY 未配置。请在 .env 文件中填写你的 API Key（可从 https://platform.deepseek.com/ 获取，新用户有免费额度）。\n\n当前使用本地模式生成电路。',
+      actions: [],
+    });
+  }
+
+  try {
+    const systemPrompt = buildSystemPrompt(circuitJson);
+
+    console.log(`[AI Circuit] 调用 ${AI_MODEL}...`);
+    const aiResponse = await fetch(`${AI_API_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${AI_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: AI_MODEL,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: message },
+        ],
+        temperature: 0.3,
+        max_tokens: 2000,
+      }),
+    });
+
+    if (!aiResponse.ok) {
+      const errText = await aiResponse.text().catch(() => '');
+      console.error(`[AI Circuit] API 错误 (${aiResponse.status}):`, errText.slice(0, 300));
+      throw new Error(`AI API 返回错误 (${aiResponse.status})：${errText.slice(0, 200)}`);
+    }
+
+    const aiData = await aiResponse.json();
+    const aiContent: string = aiData.choices?.[0]?.message?.content || '';
+
+    console.log(`[AI Circuit] AI 响应: ${aiContent.slice(0, 150)}...`);
+
+    // 尝试从 AI 回复中提取 JSON（可能在代码块中）
+    let reply = aiContent;
+    let actions: Array<any> = [];
+
+    // 策略1: ```json ... ``` 代码块
+    const jsonBlockMatch = aiContent.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
+    if (jsonBlockMatch) {
+      try {
+        const parsed = JSON.parse(jsonBlockMatch[1].trim());
+        reply = parsed.reply || aiContent;
+        actions = parsed.actions || [];
+      } catch { /* JSON 解析失败，继续尝试 */ }
+    }
+
+    // 策略2: 直接的 JSON 对象
+    if (actions.length === 0) {
+      try {
+        const parsed = JSON.parse(aiContent);
+        reply = parsed.reply || aiContent;
+        actions = parsed.actions || [];
+      } catch { /* 不是纯 JSON */ }
+    }
+
+    // 策略3: 没有 actions，只返回文字回复
+    console.log(`[AI Circuit] 解析结果: reply=${reply.slice(0, 50)}, actions=${actions.length} 个`);
+
+    res.json({ reply, actions });
+  } catch (error: any) {
+    console.error('[AI Circuit] Error:', error.message);
+    res.status(500).json({
+      error: error.message,
+      reply: `AI 服务暂时不可用：${error.message}`,
+      actions: [],
+    });
+  }
 });
 
 // 静态文件（生产环境）
