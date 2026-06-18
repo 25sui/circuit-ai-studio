@@ -964,6 +964,22 @@ export interface SimulationAnalysis {
   recommendations: string[];
 }
 
+/**
+ * 从节点 ID 中提取组件 ID。
+ * 节点命名格式: net_<componentId>_<portId> 或 net_gnd_<componentId>
+ * componentId 可能是 UUID（含连字符），所以 [^_]+ 可以正确匹配到连字符前的完整部分
+ * 但实际上 UUID 不含下划线，所以匹配是安全的。
+ */
+function extractCompIdFromNetId(netId: string): string | null {
+  // 格式1: net_gnd_xxxx
+  const gndMatch = netId.match(/^net_gnd_(.+)$/);
+  if (gndMatch) return gndMatch[1];
+  // 格式2: net_<compId>_<portId>
+  const normalMatch = netId.match(/^net_(.+?)_.+$/);
+  if (normalMatch) return normalMatch[1];
+  return null;
+}
+
 export function generateSimulationAnalysis(
   diagram: CircuitDiagram,
   simResult: SimulationResult | null,
@@ -972,31 +988,32 @@ export function generateSimulationAnalysis(
     return null;
   }
 
-  const { nodes, branches } = simResult;
+  const { nodes, branches, totalPower } = simResult;
 
-  // 1. 建立 component ID → label/type 映射
+  // ================================================================
+  // 1. 建立 component ID → label/type/properties 映射
+  // ================================================================
   const compMap = new Map<string, { label: string; type: string; props: Record<string, unknown> }>();
   diagram.components.forEach(c => {
     compMap.set(c.id, { label: c.label || c.type, type: c.type, props: c.properties || {} });
   });
 
-  // 2. 建立 node ID → 所属元件 映射 (通过 net_<compId>_<portId> 格式)
-  const nodeToComp = new Map<string, string>();
-  nodes.forEach(n => {
-    const match = n.id.match(/^net_(gnd_)?([^_]+)_/);
-    if (match) {
-      const compId = match[2];
-      if (compMap.has(compId)) {
-        nodeToComp.set(n.id, compId);
-      }
-    }
+  // 反向映射：也支持通过 label 查找（有些场景 branch id 可能不是 uuid）
+  const labelToComp = new Map<string, { id: string; type: string; props: Record<string, unknown> }>();
+  diagram.components.forEach(c => {
+    if (c.label) labelToComp.set(c.label.toLowerCase(), { id: c.id, type: c.type, props: c.properties || {} });
   });
 
-  // 3. 识别地线节点电压
-  const gndNode = nodes.find(n => n.id.includes('gnd'));
-  const gndVoltage = gndNode ? gndNode.voltage : 0;
+  // 查找元件信息的统一函数：先按 ID，再按 label
+  function findCompInfo(idOrLabel: string) {
+    let info = compMap.get(idOrLabel);
+    if (!info) info = compMap.get(labelToComp.get(idOrLabel.toLowerCase())?.id || '');
+    return info;
+  }
 
-  // 4. 电路类型识别
+  // ================================================================
+  // 2. 电路类型识别 —— 纯粹基于 diagram.components 类型
+  // ================================================================
   const comps = diagram.components;
   const hasResistor = comps.some(c => c.type === 'resistor');
   const hasCapacitor = comps.some(c => c.type === 'capacitor');
@@ -1007,10 +1024,11 @@ export function generateSimulationAnalysis(
   const hasTransistor = comps.some(c => c.type === 'transistor_npn' || c.type === 'transistor_pnp');
   const hasMosfet = comps.some(c => c.type === 'nmos' || c.type === 'pmos');
   const voltageSources = comps.filter(c => c.type === 'voltage_source');
-  const currentSources = comps.filter(c => c.type === 'current_source');
 
   let functionType = '基本电路';
-  if (hasLED && hasResistor) {
+  if (hasLED && hasResistor && hasCapacitor) {
+    functionType = 'RC-LED 驱动电路';
+  } else if (hasLED && hasResistor) {
     functionType = 'LED 驱动电路';
   } else if (hasCapacitor && hasInductor && hasResistor) {
     functionType = 'RLC 谐振/滤波电路';
@@ -1024,163 +1042,226 @@ export function generateSimulationAnalysis(
     functionType = '晶体管放大/开关电路';
   } else if (voltageSources.length >= 1 && hasResistor && comps.length <= 5) {
     const resCount = comps.filter(c => c.type === 'resistor').length;
-    if (resCount === 2) {
-      functionType = '电阻分压器';
-    } else if (resCount === 1) {
-      functionType = '简单阻性电路';
-    }
+    if (resCount === 2) functionType = '电阻分压器';
+    else if (resCount === 1) functionType = '简单阻性电路';
   } else if (hasDiode && hasResistor) {
     functionType = '二极管整流/稳压电路';
   }
 
-  // 5. 节点电压分析
-  const nodeAnalysis: string[] = [];
-  nodes.forEach(n => {
-    const v = n.voltage;
-    const displayV = Math.abs(v) < 1e-12 ? 0 : Number(v.toFixed(3));
-    
-    // 尝试找到关联的元件名称
-    const compId = nodeToComp.get(n.id);
-    const compInfo = compId ? compMap.get(compId) : null;
-    let desc = '';
-    if (n.id.includes('gnd')) {
-      desc = `参考地 (GND): ${displayV}V`;
-    } else if (compInfo) {
-      desc = `节点 (${compInfo.label}): ${displayV}V`;
-    } else {
-      desc = `节点 ${n.id.slice(0, 20)}: ${displayV}V`;
-    }
-    nodeAnalysis.push(desc);
+  // ================================================================
+  // 3. 节点电压分析 —— 直接使用 simResult.nodes 的原始数据
+  // ================================================================
+  // 排序：地线节点放最前，其余按电压降序
+  const sortedNodes = [...nodes].sort((a, b) => {
+    const aGnd = a.id.includes('gnd') ? -1 : 0;
+    const bGnd = b.id.includes('gnd') ? -1 : 0;
+    if (aGnd !== bGnd) return aGnd - bGnd;
+    return Math.abs(b.voltage) - Math.abs(a.voltage);
   });
 
-  // 6. 支路电流/功率分析
+  const nodeAnalysis: string[] = [];
+  sortedNodes.forEach((n, idx) => {
+    const v = n.voltage;
+    const displayV = formatVoltage(v);
+
+    if (n.id.includes('gnd')) {
+      nodeAnalysis.push(`🟢 参考地 (GND): ${displayV}`);
+    } else {
+      // 尝试从 net 名称推断关联的元件
+      const compId = extractCompIdFromNetId(n.id);
+      const compInfo = compId ? compMap.get(compId) : null;
+
+      if (compInfo) {
+        nodeAnalysis.push(`📍 ${compInfo.label} 端口: ${displayV}`);
+      } else {
+        nodeAnalysis.push(`📍 节点#${idx + 1}: ${displayV}`);
+      }
+    }
+  });
+
+  // ================================================================
+  // 4. 支路电流/功率分析 —— 直接使用 simResult.branches 的原始数据
+  // ================================================================
   const branchAnalysis: string[] = [];
+
+  // 先按类型分组统计
+  const typeCurrents = new Map<string, { count: number; totalI: number; totalP: number; labels: string[] }>();
+
   branches.forEach(b => {
-    const compInfo = compMap.get(b.id);
-    if (!compInfo || compInfo.type === 'ground') return;
+    const info = findCompInfo(b.id);
 
     const i = b.current;
     const p = b.power;
-    const displayI = Math.abs(i) < 1e-12 ? 0 : Number((i * 1000).toFixed(3)); // mA
-    const displayP = Math.abs(p) < 1e-12 ? 0 : Number(p.toFixed(4));
 
-    let analysisLine = `${compInfo.label} (${getComponentTypeLabel(compInfo.type)})`;
-    if (displayI !== 0) {
-      analysisLine += `: 电流 ${displayI > 0 ? displayI + 'mA' : Math.abs(displayI) + 'mA'}`;
-    }
-    if (displayP > 0) {
-      analysisLine += `, 功耗 ${displayP}W`;
-    }
+    if (info) {
+      // 成功匹配到元件 — 显示详细信息
+      const iMA = formatCurrent(i);
+      const pw = formatPower(p);
+      const line = `${info.label} (${getComponentTypeLabel(info.type)})`;
 
-    // 带评价
-    if (compInfo.type === 'led') {
-      if (displayI > 20) {
-        analysisLine += ' ⚠️ 电流过大，LED 可能烧毁';
-      } else if (displayI > 0.1 && displayI <= 20) {
-        analysisLine += ' ✅ 电流适宜';
-      } else if (displayI <= 0.1) {
-        analysisLine += ' ⚠️ 电流过小，LED 未正常发光';
+      let detail = '';
+      if (Math.abs(i) > 1e-12) detail += `电流 ${iMA}`;
+      if (p > 1e-12) detail += (detail ? ', ' : '') + `功耗 ${pw}`;
+
+      // 安全评价
+      const safety = evaluateSafety(info.type, i, p, info.props);
+      branchAnalysis.push(`${line}: ${detail}${safety ? ' ' + safety : ''}`);
+
+      // 分组统计
+      const groupKey = info.type;
+      const existing = typeCurrents.get(groupKey) || { count: 0, totalI: 0, totalP: 0, labels: [] };
+      existing.count++;
+      existing.totalI += Math.abs(i);
+      existing.totalP += p;
+      existing.labels.push(info.label);
+      typeCurrents.set(groupKey, existing);
+    } else {
+      // 未匹配到元件 — 显示原始 ID + 数值
+      if (b.id && Math.abs(i) > 1e-12) {
+        const shortId = b.id.length > 12 ? b.id.slice(0, 12) + '…' : b.id;
+        branchAnalysis.push(`支路(${shortId}): 电流 ${formatCurrent(i)}, 功耗 ${formatPower(p)}`);
       }
     }
-    if (compInfo.type === 'resistor' && displayP > 0.25) {
-      analysisLine += ' ⚠️ 功耗偏高，建议使用更大功率电阻';
-    }
-
-    branchAnalysis.push(analysisLine);
   });
 
-  // 7. 功率预算
-  const totalPower = Number(simResult.totalPower.toFixed(4));
-  let powerBudget = `总功耗: ${totalPower}W`;
-  if (totalPower > 10) {
-    powerBudget += ' ⚠️ 功耗较高，注意散热';
-  } else if (totalPower <= 0) {
-    powerBudget = '⚠️ 总功耗为 0，电路可能未形成完整回路';
+  // ================================================================
+  // 5. 功率预算 —— 直接使用 simResult.totalPower
+  // ================================================================
+  const tp = Number(totalPower.toFixed(6));
+  let powerBudget: string;
+  if (tp < 1e-9) {
+    powerBudget = `⚠️ 总功耗 ≈ 0W，电路可能未形成有效回路或处于稳态（电容开路）`;
+  } else if (tp < 0.001) {
+    powerBudget = `总功耗: ${(tp * 1000).toFixed(3)}mW — 极低功耗`;
+  } else if (tp < 1) {
+    powerBudget = `总功耗: ${(tp * 1000).toFixed(2)}mW`;
+  } else if (tp <= 10) {
+    powerBudget = `总功耗: ${tp.toFixed(3)}W — 正常范围`;
   } else {
-    powerBudget += ' — 功耗正常';
+    powerBudget = `⚠️ 总功耗: ${tp.toFixed(2)}W — 功耗较高，注意散热！`;
   }
 
-  // 8. 基于仿真数据的问题检测
+  // ================================================================
+  // 6. 问题检测 —— 基于真实仿真数值
+  // ================================================================
   const issues: string[] = [];
 
-  // 8a. 电压源短路检测
+  // 6a. 电压源过流（短路检测）
   voltageSources.forEach(vs => {
     const vsBranch = branches.find(b => b.id === vs.id);
-    if (vsBranch && vsBranch.current > 10) {
-      issues.push(`${vs.label}: 电流 ${Number((vsBranch.current * 1000).toFixed(1))}mA 过大，可能存在短路`);
+    if (vsBranch && Math.abs(vsBranch.current) > 1) {
+      issues.push(`⚡ ${vs.label || '电压源'} 电流 ${formatCurrent(vsBranch.current)} 过大，可能存在短路！`);
     }
   });
 
-  // 8b. 元件电流异常
+  // 6b. 所有支路的通用安全检查
   branches.forEach(b => {
-    const compInfo = compMap.get(b.id);
-    if (!compInfo) return;
-    const i = Math.abs(b.current * 1000);
-    if (compInfo.type === 'led' && i > 30) {
-      issues.push(`${compInfo.label}: 电流 ${i.toFixed(1)}mA，远超 LED 典型值，有烧毁风险`);
+    const info = findCompInfo(b.id);
+    if (!info) return;
+    const i = Math.abs(b.current * 1000); // mA
+    const p = b.power;
+
+    if (info.type === 'led' && i > 30) {
+      issues.push(`🔴 LED(${info.label}): ${i.toFixed(1)}mA 远超典型值(5-20mA)，有烧毁风险！`);
     }
-    if (compInfo.type === 'resistor') {
-      const r = Number(compInfo.props.resistance) || 0;
-      if (r > 0) {
-        const p = b.power;
-        if (p > 0.5) {
-          issues.push(`${compInfo.label} (${r}Ω): 功耗 ${p.toFixed(3)}W，建议使用 1W 以上额定功率电阻`);
-        }
+    if (info.type === 'led' && i > 20 && i <= 30) {
+      issues.push(`🟡 LED(${info.label}): ${i.toFixed(1)}mA 偏高，建议增大限流电阻`);
+    }
+    if (info.type === 'resistor' && p > 0.25) {
+      const r = Number(info.props.resistance) || '?';
+      issues.push(`🟡 电阻(${info.label}, ${r}Ω): 功耗 ${p.toFixed(3)}W，建议用 1/2W 以上规格`);
+    }
+    if (info.type === 'resistor' && p > 1) {
+      issues.push(`🔴 电阻(${info.label}): 功耗 ${p.toFixed(2)}W 过高！可能烧毁！`);
+    }
+  });
+
+  // 6c. 异常低电压节点（可能未连接）
+  const floatingNodes = nodes.filter(n =>
+    !n.id.includes('gnd') &&
+    Math.abs(n.voltage) > 0.001 &&
+    Math.abs(n.voltage) < 0.01 * (Math.max(...nodes.map(n2 => Math.abs(n2.voltage))) || 1)
+  );
+  if (floatingNodes.length > 0) {
+    issues.push(`⚠️ 发现 ${floatingNodes.length} 个异常低压节点，可能有连接问题`);
+  }
+
+  // ================================================================
+  // 7. 优化建议
+  // ================================================================
+  const recommendations: string[] = [];
+
+  // RC 时间常数建议
+  if (hasResistor && hasCapacitor) {
+    const resistors = comps.filter(c => c.type === 'resistor');
+    const capacitors = comps.filter(c => c.type === 'capacitor');
+    if (resistors.length >= 1 && capacitors.length >= 1) {
+      const r = Number(resistors[0].properties.resistance) || 1000;
+      const c = Number(capacitors[0].properties.capacitance) || 1e-6;
+      const tau = r * c;
+      if (tau < 1e-6) {
+        recommendations.push(`RC时间常数 τ=${tau.toExponential(1)}s 极短，适合高频滤波`);
+      } else if (tau < 1e-3) {
+        recommendations.push(`RC时间常数 τ=${(tau*1000).toFixed(1)}ms，适合音频信号处理`);
+      } else {
+        recommendations.push(`RC时间常数 τ=${(tau*1000).toFixed(1)}ms`);
       }
     }
-  });
+  }
 
-  // 8c. 悬空电压节点
-  nodes.forEach(n => {
-    const compId = nodeToComp.get(n.id);
-    if (!compId && !n.id.includes('gnd') && Math.abs(n.voltage) > 0.001) {
-      const v = n.voltage.toFixed(3);
-      issues.push(`悬空节点电压 ${v}V：该节点仅连接一个元件端口，未形成回路`);
+  // 分压器验证
+  if (functionType === '电阻分压器' && voltageSources.length > 0) {
+    const resValues = comps.filter(c => c.type === 'resistor').map(c => Number(c.properties.resistance) || 0).filter(v => v > 0);
+    if (resValues.length >= 2) {
+      const vsV = Number(voltageSources[0].properties.voltage) || 5;
+      const ratio = resValues[0] / (resValues[0] + resValues[1]);
+      const expectedV = ratio * vsV;
+      const maxNodeV = Math.max(...nodes.filter(n => !n.id.includes('gnd')).map(n => Math.abs(n.voltage)));
+      recommendations.push(`分压比理论 ${expectedV.toFixed(2)}V vs 实测最高 ${maxNodeV.toFixed(2)}V${Math.abs(maxNodeV - expectedV) > 0.05 ? ' ⚠️偏差较大' : ' ✅吻合'}`);
     }
-  });
+  }
 
-  // 9. 优化建议
-  const recommendations: string[] = [];
-  if (hasLED && branches.length > 0) {
-    const ledBranch = branches.find(b => {
-      const info = compMap.get(b.id);
+  // LED 工作状态评估
+  if (hasLED) {
+    const ledBranches = branches.filter(b => {
+      const info = findCompInfo(b.id);
       return info?.type === 'led';
     });
-    if (ledBranch) {
-      const ledI = Math.abs(ledBranch.current * 1000);
-      if (ledI < 1 && ledI > 0) {
-        recommendations.push('LED 亮度不足，可减小限流电阻阻值或提高电源电压');
-      } else if (ledI > 25) {
-        recommendations.push('LED 电流过高，建议增大限流电阻以延长 LED 寿命');
+    if (ledBranches.length > 0) {
+      const ledI = Math.abs(ledBranches[0].current * 1000);
+      if (ledI < 0.01) {
+        recommendations.push('💡 LED 几乎无电流通过，检查正向偏置是否正确');
+      } else if (ledI >= 0.01 && ledI < 5) {
+        recommendations.push(`💡 LED 电流 ${ledI.toFixed(2)}mA，亮度较低但安全`);
+      } else if (ledI >= 5 && ledI <= 20) {
+        recommendations.push(`✅ LED 工作在正常电流范围 (${ledI.toFixed(1)}mA)`);
+      } else if (ledI > 20) {
+        recommendations.push(`🔴 LED 电流 ${ledI.toFixed(1)}mA 过高！立即增大限流电阻`);
       }
-    }
-  }
-  if (functionType === '电阻分压器') {
-    const resValues = comps.filter(c => c.type === 'resistor').map(c => Number(c.properties.resistance) || 0);
-    if (resValues.length === 2) {
-      const ratio = resValues[0] / (resValues[0] + resValues[1]);
-      const expectedV = ratio * (voltageSources[0]?.properties?.voltage as number || 5);
-      // 找到分压节点
-      const nonGndNodes = nodes.filter(n => !n.id.includes('gnd') && Math.abs(n.voltage) > 0.001);
-      if (nonGndNodes.length >= 1) {
-        const actualV = nonGndNodes[nonGndNodes.length - 1].voltage;
-        if (Math.abs(actualV - expectedV) > 0.1) {
-          recommendations.push(`分压比理论值 ${expectedV.toFixed(2)}V，实际 ${actualV.toFixed(2)}V，偏差较大，请检查连接`);
-        } else {
-          recommendations.push(`分压器工作正常：理论 ${expectedV.toFixed(2)}V，实测 ${actualV.toFixed(2)}V`);
-        }
-      }
+    } else {
+      recommendations.push('💡 未检测到 LED 支路电流数据');
     }
   }
 
-  // 10. 生成总结描述
-  let summary = `这是一个 ${functionType}，`;
-  summary += `包含 ${comps.length} 个元件、${diagram.wires.length} 条导线。`;
-  if (simResult.success) {
-    summary += ` 仿真成功完成，总功耗 ${totalPower}W。`;
-  } else {
-    summary += ` 仿真检测到问题：${simResult.errorMessage || '未知错误'}。`;
+  // 电容 DC 分析提示
+  if (hasCapacitor && !hasInductor) {
+    const capBranches = branches.filter(b => {
+      const info = findCompInfo(b.id);
+      return info?.type === 'capacitor';
+    });
+    if (capBranches.every(b => Math.abs(b.current) < 1e-9)) {
+      recommendations.push('💡 电容支路直流电流 ≈0（正常：DC 下电容等效开路）。运行 AC 频响分析可查看频率特性。');
+    }
   }
+
+  // ================================================================
+  // 8. 总结
+  // ================================================================
+  const summary =
+    `这是一个「${functionType}」` +
+    `，包含 ${comps.length} 个元件、${diagram.wires.length} 条导线` +
+    `，共 ${nodes.length} 个节点、${branches.length} 条支路` +
+    `。仿真总功耗 ${tp < 0.001 ? (tp * 1000).toFixed(3) + 'mW' : tp.toFixed(4) + 'W'}。`;
 
   return {
     functionType,
@@ -1193,31 +1274,75 @@ export function generateSimulationAnalysis(
   };
 }
 
+// ============================================================
+// 辅助格式化函数
+// ============================================================
+
+function formatVoltage(v: number): string {
+  if (Math.abs(v) < 1e-12) return '0 V';
+  if (Math.abs(v) < 1e-3) return `${(v * 1e6).toFixed(2)} µV`;
+  if (Math.abs(v) < 1) return `${(v * 1000).toFixed(2)} mV`;
+  if (Math.abs(v) < 1000) return `${v.toFixed(3)} V`;
+  return `${(v / 1000).toFixed(3)} kV`;
+}
+
+function formatCurrent(i: number): string {
+  if (Math.abs(i) < 1e-12) return '≈0 A';
+  if (Math.abs(i) < 1e-9) return `${(i * 1e12).toFixed(2)} pA`;
+  if (Math.abs(i) < 1e-6) return `${(i * 1e9).toFixed(2)} nA`;
+  if (Math.abs(i) < 1e-3) return `${(i * 1e6).toFixed(2)} µA`;
+  if (Math.abs(i) < 1) return `${(i * 1000).toFixed(3)} mA`;
+  if (Math.abs(i) < 1000) return `${i.toFixed(3)} A`;
+  return `${(i / 1000).toFixed(2)} kA`;
+}
+
+function formatPower(p: number): string {
+  if (p < 1e-12) return '≈0 W';
+  if (p < 1e-9) return `${(p * 1e12).toFixed(1)} pW`;
+  if (p < 1e-6) return `${(p * 1e9).toFixed(2)} nW`;
+  if (p < 1e-3) return `${(p * 1e6).toFixed(2)} µW`;
+  if (p < 1) return `${(p * 1000).toFixed(3)} mW`;
+  if (p < 1000) return `${p.toFixed(4)} W`;
+  return `${(p / 1000).toFixed(2)} kW`;
+}
+
+/** 元件安全评估 */
+function evaluateSafety(type: string, current: number, power: number, props: Record<string, unknown>): string | null {
+  const iMA = Math.abs(current * 1000);
+
+  switch (type) {
+    case 'led':
+      if (iMA > 30) return '🔴 危险！烧毁风险';
+      if (iMA > 20) return '🟡 偏高';
+      if (iMA >= 1 && iMA <= 20) return '✅ 正常';
+      if (iMA < 0.1) return '🔵 微亮';
+      return '';
+    case 'resistor':
+      if (power > 1) return '🔴 危险！过热';
+      if (power > 0.25) return '🟡 注意散热';
+      if (power > 0.01) return '✅ 正常';
+      return '';
+    case 'voltage_source':
+      if (iMA > 1000) return '🔴 可能短路!';
+      if (iMA > 100) return '🟡 电流偏高';
+      return '';
+    default:
+      if (power > 5) return '🟡 功耗较高';
+      return '';
+  }
+}
+
 function getComponentTypeLabel(type: string): string {
   const labels: Record<string, string> = {
-    resistor: '电阻',
-    capacitor: '电容',
-    inductor: '电感',
-    voltage_source: '电压源',
-    current_source: '电流源',
-    ground: '地线',
-    wire: '导线',
-    led: 'LED',
-    diode: '二极管',
-    transistor_npn: 'NPN 三极管',
-    transistor_pnp: 'PNP 三极管',
-    op_amp: '运放',
-    switch: '开关',
-    voltmeter: '电压表',
-    ammeter: '电流表',
-    transformer: '变压器',
-    vcvs: '压控电压源',
-    ccvs: '流控电压源',
-    vccs: '压控电流源',
-    cccs: '流控电流源',
-    nmos: 'N-MOSFET',
-    pmos: 'P-MOSFET',
-    relay: '继电器',
+    resistor: '电阻', capacitor: '电容', inductor: '电感',
+    voltage_source: '电压源', current_source: '电流源', ground: '地线',
+    led: 'LED', diode: '二极管',
+    transistor_npn: 'NPN三极管', transistor_pnp: 'PNP三极管',
+    op_amp: '运放', switch: '开关',
+    voltmeter: '电压表', ammeter: '电流表',
+    transformer: '变压器', vcvs: '压控电压源', ccvs: '流控电压源',
+    vccs: '压控电流源', cccs: '流控电流源',
+    nmos: 'N-MOSFET', pmos: 'P-MOSFET', relay: '继电器',
   };
   return labels[type] || type;
 }
