@@ -531,7 +531,22 @@ export function useCircuit() {
               targetPortId: toPort as string,
               points: [],
             };
-            return { ...d, wires: [...d.wires, newWire] };
+
+            // 同步更新端口 connected 状态
+            return {
+              ...d,
+              wires: [...d.wires, newWire],
+              components: d.components.map(c => ({
+                ...c,
+                ports: c.ports.map(p => {
+                  if ((c.id === srcId && p.id === (fromPort as string)) ||
+                      (c.id === tgtId && p.id === (toPort as string))) {
+                    return { ...p, connected: true };
+                  }
+                  return p;
+                }),
+              })),
+            };
           });
         }
       });

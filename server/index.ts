@@ -717,18 +717,29 @@ ${circuitSummary}
 ### 3. clear_all — 清空画布
 { "type": "clear_all", "label": "清空画布", "payload": {} }
 
-## 元件类型及端口
+## 元件类型及端口（端口名必须精确匹配，否则连线失败）
 - voltage_source: 端口=["positive","negative"], 属性={voltage: 数字(V)}
 - current_source: 端口=["positive","negative"], 属性={current: 数字(A)}
 - resistor: 端口=["left","right"], 属性={resistance: 数字(Ω)}
-- capacitor: 端口=["top","bottom"], 属性={capacitance: 数字(F)}
+- capacitor: 端口=["left","right"], 属性={capacitance: 数字(F)}
 - inductor: 端口=["left","right"], 属性={inductance: 数字(H)}
 - diode: 端口=["anode","cathode"]
-- led: 端口=["positive","negative"]
+- led: 端口=["anode","cathode"]
 - ground: 端口=["top"]
-- opamp: 端口=["non_inverting","inverting","output","v_plus","v_minus"]
-- npn_transistor: 端口=["collector","base","emitter"]
-- pnp_transistor: 端口=["collector","base","emitter"]
+- opamp: 端口=["in_pos","in_neg","out"]
+- npn_transistor: 端口=["base","collector","emitter"]
+- pnp_transistor: 端口=["base","collector","emitter"]
+- nmos: 端口=["gate","drain","source"]
+- pmos: 端口=["gate","drain","source"]
+- transformer: 端口=["primary_left","primary_right","secondary_left","secondary_right"]
+- relay: 端口=["coil_pos","coil_neg","contact_a","contact_b"]
+- switch: 端口=["left","right"]
+- voltmeter: 端口=["positive","negative"]
+- ammeter: 端口=["positive","negative"]
+- vcvs: 端口=["in_pos","in_neg","out_pos","out_neg"]
+- vccs: 端口=["in_pos","in_neg","out_pos","out_neg"]
+- ccvs: 端口=["in_pos","in_neg","out_pos","out_neg"]
+- cccs: 端口=["in_pos","in_neg","out_pos","out_neg"]
 
 ## 元件布局指导
 - 电压源/电流源放左侧 (x≈100-150)
